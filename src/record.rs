@@ -223,7 +223,7 @@ pub fn should_record(args: &[OsString]) -> bool {
     subcommand(args).is_some_and(|s| RECORDED.contains(&s.as_str()))
 }
 
-pub fn exec_cargo(args: &[OsString]) -> ! {
+fn exec_cargo(args: &[OsString], bootstrap_storage: bool) -> ! {
     // Unrecorded commands (fmt, metadata, tree) use a pinned toolchain only
     // when it is already installed: they never trigger a download.
     let selection = match crate::toolchain::slots::selection() {
@@ -264,6 +264,12 @@ pub fn exec_cargo(args: &[OsString]) -> ! {
         }
     };
     let mut cmd;
+    #[cfg(unix)]
+    if bootstrap_storage {
+        crate::build_disk::verify_bootstrap_storage(args);
+    }
+    #[cfg(not(unix))]
+    let _ = bootstrap_storage;
     match &pinned {
         Some(tc) => {
             cmd = Command::new(tc.cargo());
@@ -363,10 +369,10 @@ pub fn run(args: Vec<OsString>, opts: Options) -> ! {
     if subcommand(&args).is_some_and(|s| RECORDED.contains(&s.as_str())) {
         crate::build_disk::admit_local(&args, opts);
     }
-    run_local(args, opts)
+    run_local(args, opts, false)
 }
 
-pub(crate) fn run_local(args: Vec<OsString>, opts: Options) -> ! {
+pub(crate) fn run_local(args: Vec<OsString>, opts: Options, bootstrap_storage: bool) -> ! {
     crate::e2e::mark("routed");
     // The build daemon's note is for this process only: out of the
     // environment before cargo or a compiler can inherit it.
@@ -374,7 +380,7 @@ pub(crate) fn run_local(args: Vec<OsString>, opts: Options) -> ! {
     crate::buildd::build_stamp();
     let mut trace = PhaseTrace::new();
     if !should_record(&args) {
-        exec_cargo(&args);
+        exec_cargo(&args, bootstrap_storage);
     }
     let id = new_run_id();
     let mut lifecycle = crate::telemetry::BuildLifecycle::start(
@@ -384,7 +390,7 @@ pub(crate) fn run_local(args: Vec<OsString>, opts: Options) -> ! {
     );
     lifecycle.report_local(&args);
     trace.mark("lifecycle-start");
-    match record(&args, opts, &id, &mut lifecycle) {
+    match record(&args, opts, &id, &mut lifecycle, bootstrap_storage) {
         Ok(code) => std::process::exit(code),
         Err(e) => {
             if e.downcast_ref::<ToolchainRequired>().is_some() {
@@ -396,7 +402,7 @@ pub(crate) fn run_local(args: Vec<OsString>, opts: Options) -> ! {
             eprintln!("justrust: recording disabled for this run: {e:#}");
             report_build_failure(&args, "recording_init", true, None);
             drop(lifecycle);
-            exec_cargo(&args);
+            exec_cargo(&args, bootstrap_storage);
         }
     }
 }
@@ -736,6 +742,7 @@ fn record(
     opts: Options,
     id: &str,
     lifecycle: &mut crate::telemetry::BuildLifecycle,
+    bootstrap_storage: bool,
 ) -> Result<i32> {
     let mut trace = PhaseTrace::new();
     // Git is observational metadata, not an input to Cargo or cache keys.
@@ -767,6 +774,12 @@ fn record(
         requested.as_deref(),
         pinned.as_ref().map(|tc| tc.id.as_str()),
     )?;
+    #[cfg(unix)]
+    if bootstrap_storage {
+        crate::build_disk::verify_bootstrap_storage(args);
+    }
+    #[cfg(not(unix))]
+    let _ = bootstrap_storage;
     let real_cargo = match &pinned {
         Some(tc) => tc.cargo(),
         None => paths::real_cargo()?,
