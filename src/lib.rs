@@ -13,6 +13,8 @@ mod account;
 mod agent_output;
 mod agents;
 mod arm64_tools;
+#[cfg(unix)]
+mod build_disk;
 mod buildd;
 mod buildscript;
 mod cross_tools;
@@ -948,6 +950,8 @@ pub fn main() -> anyhow::Result<()> {
         .as_deref()
         .and_then(|a| a.to_str())
     {
+        #[cfg(unix)]
+        Some(build_disk::RESUME_ARG) => build_disk::resume(),
         Some("__daemon") => remote_daemon::main(),
         Some(early::DAEMON_ARG) => early::daemon_main(
             std::env::args_os()

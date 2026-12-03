@@ -652,6 +652,13 @@ pub fn local_reason() -> Option<String> {
     LOCAL_REASON.get().cloned()
 }
 
+#[cfg(unix)]
+pub(crate) fn restore_local_reason(reason: String) {
+    if !reason.is_empty() {
+        let _ = LOCAL_REASON.set(reason);
+    }
+}
+
 /// The routed command (`check -p a`), for the local-build report.
 static ROUTED_CMD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 

@@ -17,6 +17,14 @@ private directories. When all slots are occupied, commands retain the existing
 shared-target fallback. Identical-request joining is a separate optimization,
 not a build-directory lock wait.
 
+On Unix, a local build uses a host disk budget if `JUSTRUST_BUILD_ADMISSION`
+points to Jcode's `build-admission.py`, or if that helper is installed at
+`~/.local/libexec/jcode-build-admission.py`. The helper runs after routing but
+before toolchain preparation and slot seeding. It shares a lease with Jcode
+builds and returns 75 instead of starting Cargo when the disk is too full.
+Without a configured or installed helper, standalone justrust keeps its
+normal behavior.
+
 Isolation must not depend on the hosted filesystem supporting reflinks. On a
 copy-on-write filesystem, seeding can cheaply clone the shared artifacts. On
 ext4, copying an entire target directory, especially its incremental caches,

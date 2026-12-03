@@ -359,6 +359,14 @@ pub fn main(args: Vec<OsString>) -> ! {
 
 /// Record `cargo <args>` and exit with cargo's exit code.
 pub fn run(args: Vec<OsString>, opts: Options) -> ! {
+    #[cfg(unix)]
+    if subcommand(&args).is_some_and(|s| RECORDED.contains(&s.as_str())) {
+        crate::build_disk::admit_local(&args, opts);
+    }
+    run_local(args, opts)
+}
+
+pub(crate) fn run_local(args: Vec<OsString>, opts: Options) -> ! {
     crate::e2e::mark("routed");
     // The build daemon's note is for this process only: out of the
     // environment before cargo or a compiler can inherit it.
