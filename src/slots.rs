@@ -446,19 +446,20 @@ pub fn target_dir_in_result(cwd: &Path, args: &[OsString]) -> anyhow::Result<Pat
 }
 
 #[cfg(unix)]
-pub(crate) fn build_storage(cwd: &Path, args: &[OsString]) -> anyhow::Result<Option<[PathBuf; 2]>> {
-    anyhow::ensure!(
-        !args
-            .iter()
-            .take_while(|arg| *arg != "--")
-            .any(|arg| { arg.to_str().is_some_and(|arg| arg.starts_with("-C")) }),
-        "Cargo -C changes build storage; invoke justrust from that directory instead"
-    );
-    target_metadata_options(args)?;
-    let Ok(metadata) = directory_metadata(cwd, args) else {
+pub(crate) fn build_storage(
+    cwd: &Path,
+    args: &[OsString],
+    cargo: &mut Command,
+) -> anyhow::Result<Option<[PathBuf; 2]>> {
+    let (metadata_args, explicit_target) = target_metadata_options(args)?;
+    let explicit_target = explicit_target.map(|path| cwd.join(path));
+    cargo.env("RUSTUP_AUTO_INSTALL", "0");
+    let Ok(metadata) =
+        query_cargo_directories(cargo, cwd, &metadata_args, explicit_target.as_deref())
+    else {
         return Ok(None);
     };
-    let Some(target) = metadata.target_directory else {
+    let Some(target) = explicit_target.or(metadata.target_directory) else {
         return Ok(None);
     };
     let build = metadata.build_directory.unwrap_or_else(|| target.clone());
@@ -530,7 +531,7 @@ fn run_cargo_directory_metadata(
     metadata_args: &[OsString],
     explicit_target: Option<&Path>,
 ) -> anyhow::Result<CargoDirectories> {
-    use anyhow::{Context, bail};
+    use anyhow::Context;
     // Artifact commands run outside the recorded-build environment. Managed-only
     // hosted machines intentionally have no system Cargo on PATH, so honor the
     // same explicit pin as the build without installing a different toolchain.
@@ -541,11 +542,21 @@ fn run_cargo_directory_metadata(
         None => paths::real_cargo().context("locating Cargo for target-directory metadata")?,
     };
     let mut cmd = Command::new(cargo);
-    if let Some(target) = explicit_target {
-        cmd.env("CARGO_TARGET_DIR", target);
-    }
     if let Some(tc) = managed {
         cmd.env("RUSTC", tc.bin("rustc"));
+    }
+    query_cargo_directories(&mut cmd, cwd, metadata_args, explicit_target)
+}
+
+fn query_cargo_directories(
+    cmd: &mut Command,
+    cwd: &Path,
+    metadata_args: &[OsString],
+    explicit_target: Option<&Path>,
+) -> anyhow::Result<CargoDirectories> {
+    use anyhow::{Context, bail};
+    if let Some(target) = explicit_target {
+        cmd.env("CARGO_TARGET_DIR", target);
     }
     cmd.current_dir(cwd)
         .env("JUSTRUST_METADATA_DIRECTORIES_V1", "1");

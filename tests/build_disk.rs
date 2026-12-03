@@ -149,6 +149,87 @@ os.execv(command[0], command)
 }
 
 #[test]
+fn successful_system_metadata_does_not_skip_selected_cargo_storage_check() {
+    let fixture = Fixture(std::env::temp_dir().join(format!(
+        "justrust-admission-selected-cargo-{}",
+        std::process::id()
+    )));
+    fs::create_dir(&fixture.0).unwrap();
+    let root = fixture.0.canonicalize().unwrap();
+    let system = root.join("system-cargo");
+    executable(
+        &system,
+        "#!/bin/sh\ntouch system-metadata\nprintf '{\"target_directory\":\"%s/target\"}' \"$PWD\"\n",
+    );
+    let toolchain = root.join("home/toolchains/1.99.987");
+    fs::create_dir_all(toolchain.join("bin")).unwrap();
+    executable(&toolchain.join("bin/rustc"), "#!/bin/sh\nexit 0\n");
+    executable(
+        &toolchain.join("bin/cargo"),
+        r#"#!/bin/sh
+if [ "$1" = metadata ]; then
+    printf '{"target_directory":"%s/target","build_directory":"%s/other-filesystem"}' "$PWD" "$PWD"
+else
+    touch build-started
+fi
+"#,
+    );
+    let helper = root.join("admission.py");
+    fs::write(
+        &helper,
+        r#"import os, pathlib, sys
+args = sys.argv[1:]
+cwd = pathlib.Path.cwd()
+assert (cwd / 'system-metadata').exists(), args
+if '--check-inherited' in args:
+    assert str(cwd / 'other-filesystem') in args, args
+    print('selected Cargo storage is not in the lease', file=sys.stderr)
+    sys.exit(75)
+assert str(cwd / 'target') in args and str(cwd / 'other-filesystem') not in args, args
+# Simulate the pin becoming available between the preliminary probe and build selection.
+import json
+(cwd / 'home/toolchains/1.99.987/justrust-toolchain.json').write_text(json.dumps({
+    'id': '1.99.987', 'manifest_date': '', 'manifest_sha256': '', 'rustc_version': '',
+    'components': [], 'installed_at': 1, 'install_secs': 0,
+}))
+os.environ['JCODE_BUILD_LEASE_FD'] = '9'
+command = args[args.index('--')+1:]
+os.execv(command[0], command)
+"#,
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_justrust"));
+    command
+        .current_dir(&root)
+        .args(["check", "-p", "fixture"])
+        .env("JUSTRUST_HOME", root.join("home"))
+        .env("JUSTRUST_BUILD_ADMISSION", helper)
+        .env("JUSTRUST_REAL_CARGO", system)
+        .env("JUSTRUST_REMOTE", "off")
+        .env("JUSTRUST_LOCAL_REASON", "disk admission selection fixture")
+        .env("JUSTRUST_TOOLCHAIN", "1.99.987")
+        .env("JUSTRUST_TOOLCHAIN_REQUIRED", "1")
+        .env("JUSTRUST_TOOLCHAIN_AUTO_INSTALL", "0")
+        .env("JUSTRUST_BUILDD", "0")
+        .env("JUSTRUST_NO_TELEMETRY", "1")
+        .env("JUSTRUST_NO_UPDATE", "1")
+        .env_remove("JUSTRUST_REMOTE_REQUIRED")
+        .env_remove("JUSTRUST_RUN_DIR");
+    for disabled in ["0", "1"] {
+        let out = command.env("JUSTRUST_DISABLE", disabled).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(75), "{disabled}: {stderr}");
+        assert!(
+            stderr.contains("selected Cargo storage is not in the lease"),
+            "{disabled}: {stderr}"
+        );
+        assert!(!root.join("build-started").exists());
+        fs::remove_file(toolchain.join("justrust-toolchain.json")).unwrap();
+        fs::remove_file(root.join("system-metadata")).unwrap();
+    }
+}
+
+#[test]
 fn local_refusal_prevents_cargo_and_slot_writes() {
     let root = std::env::temp_dir().join(format!("justrust-admission-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
