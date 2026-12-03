@@ -44,29 +44,20 @@ fn exec_helper(
         helper.display()
     );
     let cwd = std::env::current_dir()?;
-    let storage = crate::slots::build_storage(&cwd, args)?;
-    let subcommand = crate::record::subcommand(args).unwrap_or_default();
-    let mut cmd = Command::new("python3");
-    cmd.arg("-S").arg(helper).args([
-        "--owner",
-        &format!("justrust {subcommand} ({})", cwd.display()),
-        "--agent",
-    ]);
-    for arg in args {
-        let mut option = OsString::from("--agent-arg=");
-        option.push(arg);
-        cmd.arg(option);
-    }
+    let resolved = crate::slots::build_storage(&cwd, args)?;
+    let bootstrap = resolved.is_none();
+    let storage = match resolved {
+        Some(paths) => Vec::from(paths),
+        None => crate::slots::bootstrap_build_paths(&cwd, args)?,
+    };
+    let mut cmd = admission_command(helper, &cwd, args, bootstrap)?;
     for path in storage {
         cmd.arg("--path").arg(path);
-    }
-    cmd.arg("--aux-path").arg(crate::paths::home()?);
-    if let Some(path) = crate::depcache::cache_dir() {
-        cmd.arg("--aux-path").arg(path);
     }
     cmd.arg("--")
         .arg(std::env::current_exe()?)
         .arg(RESUME_ARG)
+        .arg(if bootstrap { "bootstrap" } else { "resolved" })
         .arg(if opts.agent { "agent" } else { "cargo" })
         .arg(opts.max_warnings.to_string())
         .arg(crate::route::local_reason().unwrap_or_default())
@@ -75,12 +66,87 @@ fn exec_helper(
         .with_context(|| format!("starting python3 {}", helper.display()))
 }
 
+fn admission_command(
+    helper: &Path,
+    cwd: &Path,
+    args: &[OsString],
+    bootstrap: bool,
+) -> Result<Command> {
+    let subcommand = crate::record::subcommand(args).unwrap_or_default();
+    let mut cmd = Command::new("python3");
+    cmd.arg("-S").arg(helper).args([
+        "--owner",
+        &format!("justrust {subcommand} ({})", cwd.display()),
+        "--agent",
+    ]);
+    if bootstrap {
+        // Without verified paths no package can qualify as warm. Keep the
+        // general cold build budget, or the full release budget.
+        if matches!(
+            crate::slots::profile_dir(args)
+                .file_name()
+                .and_then(|p| p.to_str()),
+            Some("release" | "release-lto")
+        ) || matches!(subcommand.as_str(), "bench" | "zigbuild")
+        {
+            cmd.arg("--agent-arg=--release");
+        }
+    } else {
+        for arg in args {
+            let mut option = OsString::from("--agent-arg=");
+            option.push(arg);
+            cmd.arg(option);
+        }
+    }
+    cmd.arg("--aux-path").arg(crate::paths::home()?);
+    if let Some(path) = crate::depcache::cache_dir() {
+        cmd.arg("--aux-path").arg(path);
+    }
+    Ok(cmd)
+}
+
+pub(crate) fn verify_bootstrap_storage(args: &[OsString]) {
+    let result = (|| -> Result<()> {
+        let cwd = std::env::current_dir()?;
+        let Some(storage) = crate::slots::build_storage(&cwd, args)? else {
+            // Keep the cold lease and let Cargo report its own manifest or
+            // toolchain error if metadata still does not resolve.
+            return Ok(());
+        };
+        let helper = helper().context("missing disk admission helper after toolchain bootstrap")?;
+        let mut cmd = admission_command(&helper, &cwd, args, true)?;
+        cmd.arg("--check-inherited");
+        for path in storage {
+            cmd.arg("--path").arg(path);
+        }
+        let status = cmd
+            .status()
+            .context("checking bootstrapped Cargo storage")?;
+        if !status.success() {
+            exit(status.code().unwrap_or(75));
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        eprintln!("build admission blocked: justrust: {error:#}");
+        exit(75);
+    }
+}
+
 pub(crate) fn resume() -> ! {
     let mut args = std::env::args_os().skip(2);
+    let storage = args.next();
     let mode = args.next();
     let warnings = args.next().and_then(|x| x.to_str()?.parse().ok());
     let reason = args.next().and_then(|x| x.into_string().ok());
-    if let (Some(mode @ ("agent" | "cargo")), Some(max_warnings), Some(reason), Some(_)) = (
+    if let (
+        Some(storage @ ("bootstrap" | "resolved")),
+        Some(mode @ ("agent" | "cargo")),
+        Some(max_warnings),
+        Some(reason),
+        Some(_),
+    ) = (
+        storage.as_deref().and_then(|s| s.to_str()),
         mode.as_deref().and_then(|m| m.to_str()),
         warnings,
         reason,
@@ -94,6 +160,7 @@ pub(crate) fn resume() -> ! {
                 agent: mode == "agent",
                 max_warnings,
             },
+            storage == "bootstrap",
         );
     }
     eprintln!("build admission blocked: missing local build lease");

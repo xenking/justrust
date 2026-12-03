@@ -446,21 +446,55 @@ pub fn target_dir_in_result(cwd: &Path, args: &[OsString]) -> anyhow::Result<Pat
 }
 
 #[cfg(unix)]
-pub(crate) fn build_storage(cwd: &Path, args: &[OsString]) -> anyhow::Result<[PathBuf; 2]> {
-    use anyhow::{Context, ensure};
-    ensure!(
+pub(crate) fn build_storage(cwd: &Path, args: &[OsString]) -> anyhow::Result<Option<[PathBuf; 2]>> {
+    anyhow::ensure!(
         !args
             .iter()
             .take_while(|arg| *arg != "--")
             .any(|arg| { arg.to_str().is_some_and(|arg| arg.starts_with("-C")) }),
         "Cargo -C changes build storage; invoke justrust from that directory instead"
     );
-    let metadata = directory_metadata(cwd, args)?;
-    let target = metadata
-        .target_directory
-        .context("Cargo metadata returned no target_directory")?;
+    target_metadata_options(args)?;
+    let Ok(metadata) = directory_metadata(cwd, args) else {
+        return Ok(None);
+    };
+    let Some(target) = metadata.target_directory else {
+        return Ok(None);
+    };
     let build = metadata.build_directory.unwrap_or_else(|| target.clone());
-    Ok([target, build])
+    Ok(Some([target, build]))
+}
+
+#[cfg(unix)]
+pub(crate) fn bootstrap_build_paths(cwd: &Path, args: &[OsString]) -> anyhow::Result<Vec<PathBuf>> {
+    let (metadata, target) = target_metadata_options(args)?;
+    let mut paths = vec![cwd.join("target"), crate::toolchain::root()?];
+    paths.extend(target.map(|path| cwd.join(path)));
+    paths.extend(
+        [
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_TARGET_DIR",
+            "CARGO_BUILD_BUILD_DIR",
+        ]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter(|value| !value.is_empty())
+        .map(|value| cwd.join(value)),
+    );
+    let manifest = metadata
+        .iter()
+        .find_map(|a| a.to_str()?.strip_prefix("--manifest-path="))
+        .map(PathBuf::from)
+        .or_else(|| {
+            metadata
+                .windows(2)
+                .find(|pair| pair[0] == "--manifest-path" || pair[0] == "-m")
+                .map(|pair| PathBuf::from(&pair[1]))
+        });
+    if let Some(manifest) = manifest.and_then(|file| file.parent().map(Path::to_path_buf)) {
+        paths.push(cwd.join(manifest).join("target"));
+    }
+    Ok(paths)
 }
 
 fn directory_metadata(cwd: &Path, args: &[OsString]) -> anyhow::Result<CargoDirectories> {
