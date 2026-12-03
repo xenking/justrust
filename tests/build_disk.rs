@@ -36,6 +36,8 @@ fi
     fs::write(
         &helper,
         r#"import pathlib, sys
+assert '--agent' in sys.argv and '--agent-arg=check' in sys.argv
+assert '--agent-arg=fixture' in sys.argv
 assert '--path' in sys.argv and str(pathlib.Path.cwd() / 'selected-target') in sys.argv
 assert str(pathlib.Path.cwd() / 'build-dir') in sys.argv
 print('fixture refusal', file=sys.stderr)

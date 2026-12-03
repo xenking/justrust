@@ -1,6 +1,7 @@
 //! Controlled real-acquire diagnostic. This is not a full build benchmark.
 //! Run explicitly with `justrust test real_acquire_warm_reuse_ab -- --ignored --nocapture`.
 use super::*;
+use std::ffi::OsStr;
 
 const CHILD_ENV: &str = "JUSTRUST_SLOT_ACQUIRE_FIXTURE_CHILD";
 const RESULT: &str = "slot-acquire-fixture:";
@@ -21,6 +22,14 @@ fn acquire_fixture_child() {
     } else {
         acquire(&args)
     };
+    if std::env::var_os("JCODE_BUILD_ADMISSION_WARM").as_deref() == Some(OsStr::new("1")) {
+        assert!(
+            acquired.is_none(),
+            "a warm reservation cannot allocate an empty unseeded slot"
+        );
+        println!("{RESULT}{}", serde_json::json!({"shared": true}));
+        return;
+    }
     if std::env::var(NO_REFLINK).as_deref() == Ok("shared") {
         assert!(
             acquired.is_none(),
@@ -155,6 +164,42 @@ fn real_acquire_without_reflinks_keeps_uncontended_shared_target() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(!root.0.join("target/justrust-slots/0").exists());
+}
+
+#[test]
+fn warm_reservation_falls_back_when_the_shared_profile_cannot_seed() {
+    let root = FixtureRoot(std::env::temp_dir().join(format!(
+        "justrust-slot-warm-admission-{}",
+        std::process::id()
+    )));
+    prepare_fixture(&root.0);
+    let _writer = try_lock(&root.0.join("target/debug/.cargo-build-lock")).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "slots::contention_tests::acquire_fixture_child",
+            "--nocapture",
+        ])
+        .current_dir(&root.0)
+        .env(CHILD_ENV, "1")
+        .env(NO_REFLINK, "1")
+        .env("JUSTRUST_SLOTS", "4")
+        .env("JUSTRUST_JOIN", "0")
+        .env("JCODE_BUILD_ADMISSION_WARM", "1")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .env_remove("CARGO_UNSTABLE_FINE_GRAIN_LOCKING")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("\"shared\":true"));
+    assert!(!root.0.join("target/justrust-slots/0/debug").exists());
 }
 
 #[test]
