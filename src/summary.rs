@@ -3587,11 +3587,16 @@ mod tests {
             Some(287)
         );
         assert_eq!(parse_crash_line("test a ... ok"), None);
-        let mut s = Summary::default();
-        s.exit = 101;
-        s.tests.passed = 14165;
-        s.tests.crashed = 1;
-        s.tests.not_run = 287;
+        let s = Summary {
+            exit: 101,
+            tests: TestStats {
+                passed: 14165,
+                crashed: 1,
+                not_run: 287,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         let footer = s.agent_footer(&Default::default());
         assert!(
             footer.contains("FAILED: 1 test process crashed, 287 tests did not run"),

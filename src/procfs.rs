@@ -146,7 +146,8 @@ fn ancestors_of(mut pid: u32) -> Vec<u32> {
 /// Holders of the file locks that processes matching `waits` are blocked on,
 /// from `/proc/locks`: a blocked request is a `N: -> ...` line under the lock
 /// `N:` it waits for. Field 5 (4 after the arrow) is the pid.
-pub fn parse_lock_holders(locks: &str, waits: impl Fn(u32) -> bool) -> Vec<u32> {
+#[cfg(any(target_os = "linux", test))]
+fn parse_lock_holders(locks: &str, waits: impl Fn(u32) -> bool) -> Vec<u32> {
     let mut held: std::collections::HashMap<&str, u32> = Default::default();
     let mut out = Vec::new();
     for line in locks.lines() {
