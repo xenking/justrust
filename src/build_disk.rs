@@ -45,24 +45,18 @@ fn exec_helper(
     );
     let cwd = std::env::current_dir()?;
     let storage = crate::slots::build_storage(&cwd, args)?;
-    let profile = crate::slots::profile_dir(args);
     let subcommand = crate::record::subcommand(args).unwrap_or_default();
-    let kind = if matches!(
-        profile.file_name().and_then(|p| p.to_str()),
-        Some("release" | "release-lto")
-    ) || matches!(subcommand.as_str(), "bench" | "zigbuild")
-    {
-        "release"
-    } else {
-        "dev"
-    };
     let mut cmd = Command::new("python3");
     cmd.arg("-S").arg(helper).args([
         "--owner",
         &format!("justrust {subcommand} ({})", cwd.display()),
-        "--kind",
-        kind,
+        "--agent",
     ]);
+    for arg in args {
+        let mut option = OsString::from("--agent-arg=");
+        option.push(arg);
+        cmd.arg(option);
+    }
     for path in storage {
         cmd.arg("--path").arg(path);
     }
