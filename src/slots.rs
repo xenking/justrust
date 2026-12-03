@@ -445,9 +445,28 @@ pub fn target_dir_in_result(cwd: &Path, args: &[OsString]) -> anyhow::Result<Pat
         .context("Cargo metadata returned no target_directory")
 }
 
+#[cfg(unix)]
+pub(crate) fn build_storage(cwd: &Path, args: &[OsString]) -> anyhow::Result<[PathBuf; 2]> {
+    use anyhow::{Context, ensure};
+    ensure!(
+        !args
+            .iter()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| { arg.to_str().is_some_and(|arg| arg.starts_with("-C")) }),
+        "Cargo -C changes build storage; invoke justrust from that directory instead"
+    );
+    let metadata = directory_metadata(cwd, args)?;
+    let target = metadata
+        .target_directory
+        .context("Cargo metadata returned no target_directory")?;
+    let build = metadata.build_directory.unwrap_or_else(|| target.clone());
+    Ok([target, build])
+}
+
 fn directory_metadata(cwd: &Path, args: &[OsString]) -> anyhow::Result<CargoDirectories> {
     let (metadata_args, explicit_target) = target_metadata_options(args)?;
-    let cacheable_cwd = if metadata_args.is_empty() {
+    let explicit_target = explicit_target.map(|path| cwd.join(path));
+    let cacheable_cwd = if metadata_args.is_empty() && explicit_target.is_none() {
         std::fs::canonicalize(cwd).ok()
     } else {
         None
@@ -457,7 +476,8 @@ fn directory_metadata(cwd: &Path, args: &[OsString]) -> anyhow::Result<CargoDire
     {
         cached
     } else {
-        let fetched = run_cargo_directory_metadata(cwd, &metadata_args)?;
+        let fetched =
+            run_cargo_directory_metadata(cwd, &metadata_args, explicit_target.as_deref())?;
         if let Some(ref canonical) = cacheable_cwd {
             save_cached_directories(canonical, &fetched);
         }
@@ -466,11 +486,6 @@ fn directory_metadata(cwd: &Path, args: &[OsString]) -> anyhow::Result<CargoDire
     // `metadata` has no --target-dir option. The build's explicit selector
     // takes precedence over environment and config, relative to its cwd.
     if let Some(target) = explicit_target {
-        let target = if target.is_absolute() {
-            target
-        } else {
-            cwd.join(target)
-        };
         v.target_directory = Some(target);
     }
     Ok(v)
@@ -479,6 +494,7 @@ fn directory_metadata(cwd: &Path, args: &[OsString]) -> anyhow::Result<CargoDire
 fn run_cargo_directory_metadata(
     cwd: &Path,
     metadata_args: &[OsString],
+    explicit_target: Option<&Path>,
 ) -> anyhow::Result<CargoDirectories> {
     use anyhow::{Context, bail};
     // Artifact commands run outside the recorded-build environment. Managed-only
@@ -491,12 +507,20 @@ fn run_cargo_directory_metadata(
         None => paths::real_cargo().context("locating Cargo for target-directory metadata")?,
     };
     let mut cmd = Command::new(cargo);
+    if let Some(target) = explicit_target {
+        cmd.env("CARGO_TARGET_DIR", target);
+    }
     if let Some(tc) = managed {
         cmd.env("RUSTC", tc.bin("rustc"));
     }
     cmd.current_dir(cwd)
         .env("JUSTRUST_METADATA_DIRECTORIES_V1", "1");
-    cmd.args([
+    let (selector, metadata_args) = metadata_args.split_at(usize::from(
+        metadata_args
+            .first()
+            .is_some_and(|arg| arg.to_string_lossy().starts_with('+')),
+    ));
+    cmd.args(selector).args([
         "metadata",
         "--no-deps",
         "--format-version",
@@ -522,6 +546,12 @@ fn run_cargo_directory_metadata(
 fn target_metadata_options(args: &[OsString]) -> anyhow::Result<(Vec<OsString>, Option<PathBuf>)> {
     let mut metadata = Vec::new();
     let mut target = None;
+    if let Some(selector) = args
+        .first()
+        .filter(|arg| arg.to_string_lossy().starts_with('+'))
+    {
+        metadata.push(selector.clone());
+    }
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == "--" {
@@ -536,16 +566,15 @@ fn target_metadata_options(args: &[OsString]) -> anyhow::Result<(Vec<OsString>, 
         } else if let Some(value) = arg.to_str().and_then(|s| s.strip_prefix("--target-dir=")) {
             anyhow::ensure!(!value.is_empty(), "empty --target-dir value");
             target = Some(PathBuf::from(value));
-        } else if arg == "--manifest-path" || arg == "--config" || arg == "-m" {
+        } else if arg == "--manifest-path" || arg == "--config" || arg == "-m" || arg == "-Z" {
             let value = args
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("missing value for {arg:?}"))?;
             metadata.push(arg.clone());
             metadata.push(value.clone());
-        } else if arg
-            .to_str()
-            .is_some_and(|s| s.starts_with("--manifest-path=") || s.starts_with("--config="))
-        {
+        } else if arg.to_str().is_some_and(|s| {
+            s.starts_with("--manifest-path=") || s.starts_with("--config=") || s.starts_with("-Z")
+        }) {
             metadata.push(arg.clone());
         }
     }
