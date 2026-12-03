@@ -9,6 +9,8 @@
 //!
 //! It fails open: if recording cannot be set up, it execs cargo unchanged.
 
+#[cfg(unix)]
+use crate::build_disk::StorageAdmission;
 use crate::{agent_output, paths, procfs, slots, summary};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -20,6 +22,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+#[cfg(not(unix))]
+type StorageAdmission = ();
 
 /// Cargo subcommands worth recording. Everything else (metadata, fmt, tree,
 /// --version, ...) is passed straight through with no overhead.
@@ -223,7 +228,7 @@ pub fn should_record(args: &[OsString]) -> bool {
     subcommand(args).is_some_and(|s| RECORDED.contains(&s.as_str()))
 }
 
-fn exec_cargo(args: &[OsString], bootstrap_storage: bool) -> ! {
+fn exec_cargo(args: &[OsString], admission: &StorageAdmission) -> ! {
     // Unrecorded commands (fmt, metadata, tree) use a pinned toolchain only
     // when it is already installed: they never trigger a download.
     let selection = match crate::toolchain::slots::selection() {
@@ -263,23 +268,17 @@ fn exec_cargo(args: &[OsString], bootstrap_storage: bool) -> ! {
             std::process::exit(1);
         }
     };
-    let mut cmd;
+    let cargo = pinned
+        .as_ref()
+        .map(crate::toolchain::Toolchain::cargo)
+        .unwrap_or_else(|| paths::real_cargo().unwrap_or_else(|_| PathBuf::from("/usr/bin/cargo")));
     #[cfg(unix)]
-    if bootstrap_storage {
-        crate::build_disk::verify_bootstrap_storage(args);
-    }
+    crate::build_disk::verify_selected_storage(admission, args, &cargo, pinned.as_ref());
     #[cfg(not(unix))]
-    let _ = bootstrap_storage;
-    match &pinned {
-        Some(tc) => {
-            cmd = Command::new(tc.cargo());
-            apply_toolchain_env(&mut cmd, tc);
-        }
-        None => {
-            cmd = Command::new(
-                paths::real_cargo().unwrap_or_else(|_| PathBuf::from("/usr/bin/cargo")),
-            );
-        }
+    let _ = admission;
+    let mut cmd = Command::new(cargo);
+    if let Some(tc) = &pinned {
+        apply_toolchain_env(&mut cmd, tc);
     }
     if subcommand(args).as_deref() == Some("zigbuild") && cfg!(target_os = "linux") {
         let result = crate::release_tools::ensure()
@@ -369,10 +368,10 @@ pub fn run(args: Vec<OsString>, opts: Options) -> ! {
     if subcommand(&args).is_some_and(|s| RECORDED.contains(&s.as_str())) {
         crate::build_disk::admit_local(&args, opts);
     }
-    run_local(args, opts, false)
+    run_local(args, opts, StorageAdmission::default())
 }
 
-pub(crate) fn run_local(args: Vec<OsString>, opts: Options, bootstrap_storage: bool) -> ! {
+pub(crate) fn run_local(args: Vec<OsString>, opts: Options, admission: StorageAdmission) -> ! {
     crate::e2e::mark("routed");
     // The build daemon's note is for this process only: out of the
     // environment before cargo or a compiler can inherit it.
@@ -380,7 +379,7 @@ pub(crate) fn run_local(args: Vec<OsString>, opts: Options, bootstrap_storage: b
     crate::buildd::build_stamp();
     let mut trace = PhaseTrace::new();
     if !should_record(&args) {
-        exec_cargo(&args, bootstrap_storage);
+        exec_cargo(&args, &admission);
     }
     let id = new_run_id();
     let mut lifecycle = crate::telemetry::BuildLifecycle::start(
@@ -390,7 +389,7 @@ pub(crate) fn run_local(args: Vec<OsString>, opts: Options, bootstrap_storage: b
     );
     lifecycle.report_local(&args);
     trace.mark("lifecycle-start");
-    match record(&args, opts, &id, &mut lifecycle, bootstrap_storage) {
+    match record(&args, opts, &id, &mut lifecycle, &admission) {
         Ok(code) => std::process::exit(code),
         Err(e) => {
             if e.downcast_ref::<ToolchainRequired>().is_some() {
@@ -402,7 +401,7 @@ pub(crate) fn run_local(args: Vec<OsString>, opts: Options, bootstrap_storage: b
             eprintln!("justrust: recording disabled for this run: {e:#}");
             report_build_failure(&args, "recording_init", true, None);
             drop(lifecycle);
-            exec_cargo(&args, bootstrap_storage);
+            exec_cargo(&args, &admission);
         }
     }
 }
@@ -742,7 +741,7 @@ fn record(
     opts: Options,
     id: &str,
     lifecycle: &mut crate::telemetry::BuildLifecycle,
-    bootstrap_storage: bool,
+    admission: &StorageAdmission,
 ) -> Result<i32> {
     let mut trace = PhaseTrace::new();
     // Git is observational metadata, not an input to Cargo or cache keys.
@@ -774,16 +773,14 @@ fn record(
         requested.as_deref(),
         pinned.as_ref().map(|tc| tc.id.as_str()),
     )?;
-    #[cfg(unix)]
-    if bootstrap_storage {
-        crate::build_disk::verify_bootstrap_storage(args);
-    }
-    #[cfg(not(unix))]
-    let _ = bootstrap_storage;
     let real_cargo = match &pinned {
         Some(tc) => tc.cargo(),
         None => paths::real_cargo()?,
     };
+    #[cfg(unix)]
+    crate::build_disk::verify_selected_storage(admission, args, &real_cargo, pinned.as_ref());
+    #[cfg(not(unix))]
+    let _ = admission;
     let me = std::env::current_exe()?.canonicalize()?;
     // Respect an existing RUSTC unless it already points at us.
     let real_rustc = match &pinned {
