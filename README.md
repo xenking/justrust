@@ -251,6 +251,13 @@ For agents without a browser, `justrust login --no-wait` prints a sign-in link.
 For CI, set `JCODE_API_KEY` from your [account](https://jcode.sh/account).
 More setup details: [remote builds](docs/remote.md).
 
+On Unix, local builds check host disk headroom when `JUSTRUST_BUILD_ADMISSION`
+points to Jcode's `build-admission.py`, or when that helper is installed at
+`~/.local/libexec/jcode-build-admission.py`. After routing but before toolchain
+preparation and slot seeding, justrust shares a disk lease with Jcode builds.
+It exits 75 without starting Cargo if the disk is too full. Without the helper,
+standalone justrust keeps its normal behavior.
+
 ## Goal
 
 **The shortest possible path from a source edit to a trustworthy test result.**
