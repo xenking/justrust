@@ -1664,6 +1664,17 @@ fn acquire_with_probe_and_fs(
     // fine-grained Cargo writers hold a shared build lock, so snapshot_guard
     // excludes them as well as older directory-locking Cargo versions.
     let stamp = shared_guard.as_ref().map(|_| shared_stamp(&shared_profile));
+    if stamp.is_none()
+        && std::env::var_os("JCODE_BUILD_ADMISSION_WARM").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        && !(has_units(&slot_profile)
+            && std::fs::read_to_string(root.join(format!("{n}.req")))
+                .is_ok_and(|previous| same_compile_request(&previous, &key)))
+    {
+        // Admission saw warm artifacts in the shared profile. If we cannot
+        // seed this slot, don't turn that warm reservation into a cold build.
+        return None;
+    }
     if let Some(stamp) = stamp {
         if !meta.seeded || !has_units(&slot_profile) {
             eprintln!(
